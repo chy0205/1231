@@ -138,13 +138,24 @@
                             </button>
                             <button type="button" onclick="clearSearch()" class="px-3 py-2.5 text-slate-600 hover:bg-white border border-slate-200 rounded-xl text-sm font-bold">清除</button>
                         </div>
-                        <p id="searchStatus" class="text-xs text-slate-500" role="status">可搭配左側篩選條件；變更條件會重設名單勾選。</p>
+                        <p id="searchStatus" class="text-xs text-slate-500" role="status">可搭配左側篩選條件；搜尋或篩選會保留已勾選名單。</p>
                     </form>
                     <div id="itemList" class="flex-1 overflow-y-auto divide-y divide-slate-50 bg-slate-50/30">
                         <div class="p-10 text-center text-slate-400 text-sm flex flex-col items-center gap-3">正在載入試算表資料...</div>
                     </div>
                 </div>
 
+                <section class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden" aria-label="依勾選順序匯出的名單">
+                    <div class="p-4 border-b border-slate-100 flex items-center justify-between gap-2">
+                        <div>
+                            <h2 class="font-bold text-slate-800 text-sm">已選名單 <span id="selectedCount" class="ml-1 text-blue-600">0 筆</span></h2>
+                            <p class="text-xs text-slate-500 mt-1">依勾選順序排放及匯出，搜尋或篩選不會清除名單。</p>
+                        </div>
+                        <button id="clearSelectionBtn" type="button" onclick="clearSelection()" disabled class="shrink-0 text-xs font-bold text-red-600 disabled:text-slate-300 hover:underline">清除全部</button>
+                    </div>
+                    <ol id="selectedList" class="max-h-64 overflow-y-auto divide-y divide-slate-100" aria-label="匯出順序"></ol>
+                    <p id="selectionEmpty" class="px-4 py-5 text-center text-sm text-slate-400">尚未勾選任何名單</p>
+                </section>
                 <div class="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm flex flex-col md:flex-row gap-4">
                     <input type="password" id="docPassword" placeholder="輸入文件密碼" class="flex-1 px-4 py-3 bg-slate-50 border rounded-xl outline-none focus:ring-2 focus:ring-blue-500 transition-all">
                     <button onclick="submitData()" id="submitBtn" class="bg-blue-600 text-white px-8 py-3 rounded-xl font-bold shadow-lg hover:bg-blue-700 transition-all flex items-center justify-center gap-2 disabled:bg-slate-400 active:scale-95">
@@ -168,6 +179,12 @@
         };
         
         let rawHeaders = [], allDataRows = [], selectedFilters = {}, currentUserRealName = "";
+
+        // Map 依加入順序迭代；資料列 ID 只在本次資料載入期間有效。
+        const selectedRows = new Map();
+        let rowIds = new Map();
+        let isSubmitting = false;
+        let isFetching = false;
 
         let searchFields = [];
         let activeSearch = { field: 'all', keyword: '' };
@@ -274,6 +291,9 @@
         }
 
         async function fetchData(isInitial = false) {
+            if (isFetching || isSubmitting) return;
+            if (!isInitial && selectedRows.size > 0 && !window.confirm('重新整理將清除目前已選名單，確定繼續？')) return;
+            isFetching = true;
             const listDiv = document.getElementById('itemList');
             const loginBtn = document.getElementById('loginBtn');
             const originalText = loginBtn ? loginBtn.innerText : "";
@@ -284,12 +304,15 @@
                 listDiv.innerHTML = '<div class="p-10 text-center text-slate-400 text-sm flex flex-col items-center gap-3"><div class="w-6 h-6 border-2 border-blue-600 border-t-transparent rounded-full animate-spin"></div>讀取雲端資料中...</div>';
             }
             
+            syncSelectionUI();
             try {
                 const res = await fetch(API_URL);
                 const result = await res.json();
                 
                 rawHeaders = (result.headers || []).map(h => String(h).trim());
                 allDataRows = result.rows || [];
+                rowIds = new Map(allDataRows.map((row, index) => [row, index]));
+                selectedRows.clear();
                 
                 createFilterUI();
                 createSearchUI();
@@ -308,6 +331,8 @@
                 }
             } finally {
                 if (isInitial && loginBtn) loginBtn.innerText = originalText;
+                isFetching = false;
+                syncSelectionUI();
             }
         }
 
@@ -372,22 +397,94 @@
             document.getElementById('mainApp').classList.remove('blur-md');
         }
 
-        function toggleSelectAll(checked) {
-            const checkboxes = document.querySelectorAll('input[name="item"]');
-            checkboxes.forEach(cb => {
-                cb.checked = checked;
-            });
+        function formatExportRow(row) {
+            const valA = row[rawHeaders[1]] || "";
+            let valB = row[rawHeaders[0]] || "";
+            const valD = row[rawHeaders[3]] || "";
+            const valS = row[rawHeaders[18]] || "";
+            if (valB && !isNaN(valB)) valB = String(Number(valB));
+            return `${valA} ${valB} ${valD}｜（${valS}）`.trim();
         }
 
-        function syncSelectAllState() {
-            const checkboxes = document.querySelectorAll('input[name="item"]');
-            const selectAll = document.getElementById('selectAllItems');
-            if (checkboxes.length === 0) {
-                selectAll.checked = false;
-                return;
+        function setRowSelected(id, checked) {
+            if (isSubmitting || isFetching || !Number.isInteger(id) || !allDataRows[id]) return;
+            if (checked) {
+                if (!selectedRows.has(id)) selectedRows.set(id, formatExportRow(allDataRows[id]));
+            } else {
+                selectedRows.delete(id);
             }
-            const allChecked = Array.from(checkboxes).every(cb => cb.checked);
-            selectAll.checked = allChecked;
+        }
+
+        function onItemChange(checkbox) {
+            setRowSelected(Number(checkbox.dataset.rowId), checkbox.checked);
+            syncSelectionUI();
+        }
+
+        function toggleSelectAll(checked) {
+            if (isSubmitting || isFetching) return;
+            document.querySelectorAll('input[name="item"]').forEach(cb => {
+                setRowSelected(Number(cb.dataset.rowId), checked);
+            });
+            syncSelectionUI();
+        }
+
+        function clearSelection() {
+            if (isSubmitting || isFetching) return;
+            selectedRows.clear();
+            syncSelectionUI();
+        }
+
+        function syncSelectionUI() {
+            const busy = isSubmitting || isFetching;
+            const entries = Array.from(selectedRows.entries());
+            const positions = new Map(entries.map(([id], index) => [id, index + 1]));
+            const checkboxes = Array.from(document.querySelectorAll('input[name="item"]'));
+            checkboxes.forEach(cb => {
+                const position = positions.get(Number(cb.dataset.rowId));
+                cb.checked = position !== undefined;
+                cb.disabled = busy;
+                const number = cb.closest('label')?.querySelector('[data-selection-order]');
+                if (number) {
+                    number.textContent = position === undefined ? '' : '第 ' + position + ' 筆';
+                    number.classList.toggle('hidden', position === undefined);
+                }
+            });
+            const selectAll = document.getElementById('selectAllItems');
+            const visibleSelected = checkboxes.filter(cb => cb.checked).length;
+            selectAll.checked = checkboxes.length > 0 && visibleSelected === checkboxes.length;
+            selectAll.indeterminate = visibleSelected > 0 && visibleSelected < checkboxes.length;
+            selectAll.disabled = busy || checkboxes.length === 0;
+
+            document.getElementById('selectedCount').textContent = entries.length + ' 筆';
+            document.getElementById('selectionEmpty').classList.toggle('hidden', entries.length > 0);
+            document.getElementById('clearSelectionBtn').disabled = busy || entries.length === 0;
+            document.getElementById('refreshBtn').disabled = busy;
+            document.getElementById('submitBtn').disabled = busy;
+            const list = document.getElementById('selectedList');
+            const fragment = document.createDocumentFragment();
+            entries.forEach(([id, value], index) => {
+                const li = document.createElement('li');
+                li.className = 'flex items-center gap-3 px-4 py-3 text-sm';
+                const number = document.createElement('span');
+                number.className = 'shrink-0 rounded-lg bg-blue-50 px-2 py-1 text-xs font-bold text-blue-700';
+                number.textContent = String(index + 1);
+                const name = document.createElement('span');
+                name.className = 'flex-1 min-w-0 break-words text-slate-700';
+                name.textContent = value;
+                const remove = document.createElement('button');
+                remove.type = 'button';
+                remove.className = 'shrink-0 text-xs text-slate-500 hover:text-red-600 disabled:text-slate-300';
+                remove.textContent = '移除';
+                remove.setAttribute('aria-label', '移除第 ' + (index + 1) + ' 筆');
+                remove.disabled = busy;
+                remove.onclick = () => {
+                    setRowSelected(id, false);
+                    syncSelectionUI();
+                };
+                li.append(number, name, remove);
+                fragment.appendChild(li);
+            });
+            list.replaceChildren(fragment);
         }
 
         function createFilterUI() {
@@ -538,7 +635,7 @@
                 : searchFields.find(field => field.id === activeSearch.field)?.label || '指定項目';
             status.textContent = activeSearch.keyword
                 ? `搜尋「${label}」：${activeSearch.keyword}，共 ${count} 筆符合。`
-                : '可搭配左側篩選條件；變更條件會重設名單勾選。';
+                : '可搭配左側篩選條件；搜尋或篩選會保留已勾選名單。';
         }
 
         function applyFilters() {
@@ -565,14 +662,11 @@
 
         function renderList(data) {
             const listDiv = document.getElementById('itemList');
-            const selectAll = document.getElementById('selectAllItems');
             document.getElementById('matchCount').innerText = `${data.length} 項符合`;
-            
-            // 每次重新渲染名單時，將「全選」核取方塊重設為不勾選
-            if (selectAll) selectAll.checked = false;
             
             if (data.length === 0) {
                 listDiv.innerHTML = '<div class="p-20 text-center text-slate-400 text-sm italic py-32 flex flex-col items-center gap-4"><i data-lucide="inbox" class="w-12 h-12 text-slate-200"></i>目前沒有符合條件的資料</div>';
+                syncSelectionUI();
                 lucide.createIcons();
                 return;
             }
@@ -600,22 +694,17 @@
                             </div>`;
                 }).join('');
 
-                const valA = row[rawHeaders[1]] || ""; 
-                let valB = row[rawHeaders[0]] || "";   
-                const valD = row[rawHeaders[3]] || ""; 
-                const valS = row[rawHeaders[18]] || ""; 
-
-                if (valB && !isNaN(valB)) valB = String(Number(valB));
-                const exportVal = `${valA} ${valB} ${valD}｜（${valS}）`.trim();
+                const rowId = rowIds.get(row);
                 
                 return `
                 <label class="flex items-start p-5 hover:bg-white cursor-pointer transition-all border-b border-slate-100 group relative">
-                    <input type="checkbox" name="item" onchange="syncSelectAllState()" data-export-val="${exportVal}" class="w-6 h-6 mt-3 rounded-md border-slate-300 text-blue-600 focus:ring-blue-500 shrink-0 shadow-sm">
+                    <input type="checkbox" name="item" onchange="onItemChange(this)" data-row-id="${rowId}" class="w-6 h-6 mt-3 rounded-md border-slate-300 text-blue-600 focus:ring-blue-500 shrink-0 shadow-sm">
                     <div class="ml-5 flex-1 overflow-hidden">
                         <div class="flex justify-between items-center mb-3">
                             <span class="text-[10px] text-slate-400 font-medium flex items-center gap-1">
                                 <i data-lucide="hash" class="w-3 h-3"></i> 行號 #${idx + 2} <span class="mx-1 text-slate-200">|</span> <span class="text-amber-600 font-bold">${row['_來源分頁'] || 'Sheet'}</span>
                             </span>
+                            <span data-selection-order class="hidden shrink-0 text-xs font-bold text-blue-700 bg-blue-50 rounded-full px-2 py-1"></span>
                         </div>
                         <div class="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-8 gap-x-6 gap-y-4">
                             ${displayContent}
@@ -624,14 +713,16 @@
                 </label>`;
             }).join('');
             
+            syncSelectionUI();
             lucide.createIcons();
         }
 
         async function submitData() {
+            if (isSubmitting || isFetching) return;
             const pwd = document.getElementById('docPassword').value.trim();
-            const checked = document.querySelectorAll('input[name="item"]:checked');
+            const orderedItems = Array.from(selectedRows.values());
             
-            if (checked.length === 0) return showModal("提醒", "請至少選擇一項資料", "error");
+            if (orderedItems.length === 0) return showModal("提醒", "請至少選擇一項資料", "error");
             
             const targetDocId = DOC_MAP[pwd];
             if (!targetDocId) return showModal("錯誤", "文件密碼不正確，無法匯出", "error");
@@ -639,13 +730,14 @@
             const btn = document.getElementById('submitBtn');
             const originalHTML = btn.innerHTML;
             
-            btn.disabled = true;
+            isSubmitting = true;
+            syncSelectionUI();
             btn.innerText = "傳送中...";
 
             try {
                 const payload = {
                     action: 'export',
-                    items: Array.from(checked).map(i => i.getAttribute('data-export-val')),
+                    items: orderedItems,
                     docId: pwd,
                     targetDocId: targetDocId,
                     sender: currentUserRealName || "使用者"
@@ -653,8 +745,8 @@
 
                 const res = await postToGAS(payload);
                 if (res.success) {
-                    showModal("發送成功", `已成功將 ${checked.length} 筆資料匯出至雲端！`);
-                    checked.forEach(c => c.checked = false);
+                    showModal("發送成功", `已成功將 ${orderedItems.length} 筆資料匯出至雲端！`);
+                    selectedRows.clear();
                     document.getElementById('docPassword').value = '';
                 } else { 
                     showModal("匯出失敗", res.message, "error"); 
@@ -662,8 +754,9 @@
             } catch (e) { 
                 showModal("錯誤", "伺服器連線失敗", "error"); 
             } finally {
-                btn.disabled = false;
+                isSubmitting = false;
                 btn.innerHTML = originalHTML;
+                syncSelectionUI();
                 lucide.createIcons();
             }
         }
@@ -671,8 +764,6 @@
         function resetFilters() {
             clearSearch(false);
             document.querySelectorAll('#filterAccordion input[type="checkbox"]').forEach(c => c.checked = false);
-            const selectAll = document.getElementById('selectAllItems');
-            if (selectAll) selectAll.checked = false;
             for(let h in selectedFilters) selectedFilters[h] = [];
             applyFilters();
         }
