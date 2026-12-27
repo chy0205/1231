@@ -121,6 +121,25 @@
                             <i data-lucide="refresh-cw" class="w-5 h-5"></i>
                         </button>
                     </div>
+                    <form id="searchForm" onsubmit="runSearch(event)" class="px-4 py-3 border-b border-slate-100 bg-slate-50/70 space-y-2">
+                        <div class="flex flex-wrap items-end gap-2">
+                            <label class="flex flex-col gap-1 w-full sm:w-auto sm:min-w-[140px]">
+                                <span class="text-xs font-bold text-slate-600">搜尋項目</span>
+                                <select id="searchField" class="w-full px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-blue-500">
+                                    <option value="all">全部顯示項目</option>
+                                </select>
+                            </label>
+                            <label class="flex flex-col gap-1 flex-1 min-w-[140px]">
+                                <span class="text-xs font-bold text-slate-600">關鍵字</span>
+                                <input type="search" id="searchKeyword" placeholder="輸入關鍵字" class="w-full px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-blue-500">
+                            </label>
+                            <button type="submit" class="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2.5 rounded-xl text-sm font-bold flex items-center justify-center gap-1.5">
+                                <i data-lucide="search" class="w-4 h-4"></i>搜尋
+                            </button>
+                            <button type="button" onclick="clearSearch()" class="px-3 py-2.5 text-slate-600 hover:bg-white border border-slate-200 rounded-xl text-sm font-bold">清除</button>
+                        </div>
+                        <p id="searchStatus" class="text-xs text-slate-500" role="status">可搭配左側篩選條件；變更條件會重設名單勾選。</p>
+                    </form>
                     <div id="itemList" class="flex-1 overflow-y-auto divide-y divide-slate-50 bg-slate-50/30">
                         <div class="p-10 text-center text-slate-400 text-sm flex flex-col items-center gap-3">正在載入試算表資料...</div>
                     </div>
@@ -149,6 +168,9 @@
         };
         
         let rawHeaders = [], allDataRows = [], selectedFilters = {}, currentUserRealName = "";
+
+        let searchFields = [];
+        let activeSearch = { field: 'all', keyword: '' };
 
         const targetSpecs = [
             { letter: 'A', idx: 0 },
@@ -270,6 +292,7 @@
                 allDataRows = result.rows || [];
                 
                 createFilterUI();
+                createSearchUI();
                 
                 if (isInitial) {
                     showClassSelection();
@@ -450,6 +473,74 @@
             applyFilters();
         }
 
+        // 搜尋欄位依目前試算表的顯示欄位動態產生，不依賴固定欄名。
+        function createSearchUI() {
+            const select = document.getElementById('searchField');
+            const previousField = select.value;
+            searchFields = [{ id: 'sheet', label: '工作表名稱', read: row => row['_來源分頁'] || '未知' }];
+            targetSpecs.forEach(spec => {
+                if (spec.isVirtual) {
+                    searchFields.push({
+                        id: 'unit', label: spec.customLabel,
+                        read: row => extractUnitFromS(row[rawHeaders[18]])
+                    });
+                } else {
+                    const header = rawHeaders[spec.idx];
+                    if (!header) return;
+                    searchFields.push({
+                        id: 'column-' + spec.idx, label: header, read: row => row[header]
+                    });
+                }
+            });
+            select.replaceChildren(new Option('全部顯示項目', 'all'));
+            searchFields.forEach(field => select.add(new Option(field.label, field.id)));
+            const hasField = id => id === 'all' || searchFields.some(field => field.id === id);
+            select.value = hasField(previousField) ? previousField : 'all';
+            if (!hasField(activeSearch.field)) {
+                activeSearch = { field: 'all', keyword: '' };
+                select.value = 'all';
+                document.getElementById('searchKeyword').value = '';
+            }
+        }
+
+        function normalizeSearch(value) {
+            return String(value ?? '').normalize('NFKC').trim().toLocaleLowerCase('zh-TW');
+        }
+
+        function matchesSearch(row) {
+            const query = normalizeSearch(activeSearch.keyword);
+            if (!query) return true;
+            const fields = activeSearch.field === 'all'
+                ? searchFields
+                : searchFields.filter(field => field.id === activeSearch.field);
+            return fields.some(field => normalizeSearch(field.read(row)).includes(query));
+        }
+
+        function runSearch(event) {
+            event.preventDefault();
+            activeSearch = {
+                field: document.getElementById('searchField').value,
+                keyword: document.getElementById('searchKeyword').value.trim()
+            };
+            applyFilters();
+        }
+
+        function clearSearch(apply = true) {
+            activeSearch = { field: 'all', keyword: '' };
+            document.getElementById('searchField').value = 'all';
+            document.getElementById('searchKeyword').value = '';
+            if (apply) applyFilters();
+        }
+
+        function updateSearchStatus(count) {
+            const status = document.getElementById('searchStatus');
+            const label = activeSearch.field === 'all' ? '全部顯示項目'
+                : searchFields.find(field => field.id === activeSearch.field)?.label || '指定項目';
+            status.textContent = activeSearch.keyword
+                ? `搜尋「${label}」：${activeSearch.keyword}，共 ${count} 筆符合。`
+                : '可搭配左側篩選條件；變更條件會重設名單勾選。';
+        }
+
         function applyFilters() {
             const filtered = allDataRows.filter(row => {
                 for (let h in selectedFilters) {
@@ -466,8 +557,9 @@
                         }
                     }
                 }
-                return true;
+                return matchesSearch(row);
             });
+            updateSearchStatus(filtered.length);
             renderList(filtered);
         }
 
@@ -577,6 +669,7 @@
         }
 
         function resetFilters() {
+            clearSearch(false);
             document.querySelectorAll('#filterAccordion input[type="checkbox"]').forEach(c => c.checked = false);
             const selectAll = document.getElementById('selectAllItems');
             if (selectAll) selectAll.checked = false;
