@@ -145,13 +145,22 @@
                     </div>
                 </div>
 
-                <section class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden" aria-label="依勾選順序匯出的名單">
+                <section class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden" aria-label="已選名單與匯出排序">
                     <div class="p-4 border-b border-slate-100 flex items-center justify-between gap-2">
                         <div>
                             <h2 class="font-bold text-slate-800 text-sm">已選名單 <span id="selectedCount" class="ml-1 text-blue-600">0 筆</span></h2>
-                            <p class="text-xs text-slate-500 mt-1">依勾選順序排放及匯出，搜尋或篩選不會清除名單。</p>
+                            <p class="text-xs text-slate-500 mt-1">搜尋或篩選不會清除名單，匯出依下方排序。</p>
                         </div>
                         <button id="clearSelectionBtn" type="button" onclick="clearSelection()" disabled class="shrink-0 text-xs font-bold text-red-600 disabled:text-slate-300 hover:underline">清除全部</button>
+                    </div>
+                    <div class="px-4 py-3 bg-slate-50/70 border-b border-slate-100 space-y-1.5">
+                        <label for="selectionSortMode" class="block text-xs font-bold text-slate-600">匯出排序</label>
+                        <select id="selectionSortMode" onchange="changeSelectionSort(this.value)" class="w-full sm:w-auto min-w-[200px] px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-blue-500">
+                            <option value="click">依勾選順序</option>
+                            <option value="number">依號碼（小到大）</option>
+                            <option value="manual">自訂排序</option>
+                        </select>
+                        <p id="selectionSortHint" class="text-xs text-slate-500">依照點選的先後順序排列。</p>
                     </div>
                     <ol id="selectedList" class="max-h-64 overflow-y-auto divide-y divide-slate-100" aria-label="匯出順序"></ol>
                     <p id="selectionEmpty" class="px-4 py-5 text-center text-sm text-slate-400">尚未勾選任何名單</p>
@@ -182,6 +191,9 @@
 
         // Map 依加入順序迭代；資料列 ID 只在本次資料載入期間有效。
         const selectedRows = new Map();
+        let selectionSortMode = 'click';
+        let manualOrder = null;
+        const numberCollator = new Intl.Collator('zh-TW', { numeric: true, sensitivity: 'base' });
         let rowIds = new Map();
         let isSubmitting = false;
         let isFetching = false;
@@ -312,7 +324,7 @@
                 rawHeaders = (result.headers || []).map(h => String(h).trim());
                 allDataRows = result.rows || [];
                 rowIds = new Map(allDataRows.map((row, index) => [row, index]));
-                selectedRows.clear();
+                resetSelectionState();
                 
                 createFilterUI();
                 createSearchUI();
@@ -406,12 +418,73 @@
             return `${valA} ${valB} ${valD}｜（${valS}）`.trim();
         }
 
+        // A 欄就是既有匯出格式使用的號碼；空白號碼置末，同號維持原勾選先後。
+        function readSelectionNumber(id) {
+            return String(allDataRows[id]?.[rawHeaders[0]] ?? '').normalize('NFKC').trim();
+        }
+
+        function getOrderedEntries() {
+            const entries = Array.from(selectedRows.entries());
+            if (selectionSortMode === 'number') {
+                return entries.sort(([idA], [idB]) => {
+                    const a = readSelectionNumber(idA), b = readSelectionNumber(idB);
+                    if (!a || !b) return a ? -1 : b ? 1 : 0;
+                    return numberCollator.compare(a, b);
+                });
+            }
+            if (selectionSortMode === 'manual' && manualOrder !== null) {
+                const used = new Set();
+                const ordered = [];
+                manualOrder.forEach(id => {
+                    if (selectedRows.has(id) && !used.has(id)) {
+                        ordered.push([id, selectedRows.get(id)]);
+                        used.add(id);
+                    }
+                });
+                entries.forEach(entry => {
+                    if (!used.has(entry[0])) ordered.push(entry);
+                });
+                return ordered;
+            }
+            return entries;
+        }
+
+        function changeSelectionSort(mode) {
+            if (isSubmitting || isFetching || !['click', 'number', 'manual'].includes(mode)) return;
+            // 第一次手動排序從目前畫面順序開始；之後可切回已編排的自訂順序。
+            if (mode === 'manual' && manualOrder === null) {
+                manualOrder = getOrderedEntries().map(([id]) => id);
+            }
+            selectionSortMode = mode;
+            syncSelectionUI();
+        }
+
+        function moveSelection(id, direction) {
+            if (isSubmitting || isFetching || selectionSortMode !== 'manual' || ![-1, 1].includes(direction)) return;
+            const ids = getOrderedEntries().map(([rowId]) => rowId);
+            const index = ids.indexOf(id);
+            const target = index + direction;
+            if (index < 0 || target < 0 || target >= ids.length) return;
+            [ids[index], ids[target]] = [ids[target], ids[index]];
+            manualOrder = ids;
+            syncSelectionUI();
+        }
+
+        function resetSelectionState() {
+            selectedRows.clear();
+            manualOrder = null;
+        }
+
         function setRowSelected(id, checked) {
             if (isSubmitting || isFetching || !Number.isInteger(id) || !allDataRows[id]) return;
             if (checked) {
-                if (!selectedRows.has(id)) selectedRows.set(id, formatExportRow(allDataRows[id]));
+                if (!selectedRows.has(id)) {
+                    selectedRows.set(id, formatExportRow(allDataRows[id]));
+                    if (manualOrder !== null) manualOrder.push(id);
+                }
             } else {
                 selectedRows.delete(id);
+                if (manualOrder !== null) manualOrder = manualOrder.filter(rowId => rowId !== id);
             }
         }
 
@@ -430,13 +503,21 @@
 
         function clearSelection() {
             if (isSubmitting || isFetching) return;
-            selectedRows.clear();
+            resetSelectionState();
             syncSelectionUI();
         }
 
         function syncSelectionUI() {
             const busy = isSubmitting || isFetching;
-            const entries = Array.from(selectedRows.entries());
+            const entries = getOrderedEntries();
+            const sortMode = document.getElementById('selectionSortMode');
+            sortMode.value = selectionSortMode;
+            sortMode.disabled = busy;
+            document.getElementById('selectionSortHint').textContent = {
+                click: '依照點選的先後順序排列。',
+                number: '依號碼由小到大排列；同號依勾選順序，空白號碼置末。',
+                manual: '使用上移、下移調整順序；新增名單會排在最後。'
+            }[selectionSortMode];
             const positions = new Map(entries.map(([id], index) => [id, index + 1]));
             const checkboxes = Array.from(document.querySelectorAll('input[name="item"]'));
             checkboxes.forEach(cb => {
@@ -481,7 +562,23 @@
                     setRowSelected(id, false);
                     syncSelectionUI();
                 };
-                li.append(number, name, remove);
+                li.append(number, name);
+                if (selectionSortMode === 'manual') {
+                    const controls = document.createElement('div');
+                    controls.className = 'shrink-0 flex gap-1';
+                    [-1, 1].forEach(direction => {
+                        const move = document.createElement('button');
+                        move.type = 'button';
+                        move.className = 'min-w-[44px] min-h-[40px] px-1.5 rounded-lg border border-slate-200 text-xs font-bold text-blue-700 hover:bg-blue-50 disabled:text-slate-300 disabled:bg-slate-50';
+                        move.textContent = direction === -1 ? '上移' : '下移';
+                        move.setAttribute('aria-label', (direction === -1 ? '上移' : '下移') + '第 ' + (index + 1) + ' 筆');
+                        move.disabled = busy || (direction === -1 ? index === 0 : index === entries.length - 1);
+                        move.onclick = () => moveSelection(id, direction);
+                        controls.appendChild(move);
+                    });
+                    li.appendChild(controls);
+                }
+                li.appendChild(remove);
                 fragment.appendChild(li);
             });
             list.replaceChildren(fragment);
@@ -720,7 +817,7 @@
         async function submitData() {
             if (isSubmitting || isFetching) return;
             const pwd = document.getElementById('docPassword').value.trim();
-            const orderedItems = Array.from(selectedRows.values());
+            const orderedItems = getOrderedEntries().map(([, value]) => value);
             
             if (orderedItems.length === 0) return showModal("提醒", "請至少選擇一項資料", "error");
             
@@ -746,7 +843,7 @@
                 const res = await postToGAS(payload);
                 if (res.success) {
                     showModal("發送成功", `已成功將 ${orderedItems.length} 筆資料匯出至雲端！`);
-                    selectedRows.clear();
+                    resetSelectionState();
                     document.getElementById('docPassword').value = '';
                 } else { 
                     showModal("匯出失敗", res.message, "error"); 
